@@ -1,44 +1,117 @@
-- name: Install required system packages
-  apt:
-    name:
-      - apt-transport-https
-      - ca-certificates
-      - curl
-      - software-properties-common
-      - virtualenv
-    state: latest
-  register: required_packages
+---
+- name: Gather distribution facts if not already available
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "!min"
+      - distribution
+  when: >-
+    ansible_facts['distribution'] is not defined or
+    ansible_facts['distribution_release'] is not defined
 
-- name: Add Docker GPG apt Key
-  apt_key:
-    url: https://download.docker.com/linux/ubuntu/gpg
-    state: present
-  register: docker_apt_key
+- name: Ensure target distribution is supported
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] in ['Ubuntu', 'Debian']
+      - ansible_facts['distribution_release'] | default('', true) | length > 0
+    fail_msg: >-
+      Unsupported distribution '{{ ansible_facts['distribution'] | default('unknown') }}'
+      ({{ ansible_facts['distribution_release'] | default('unknown') }}).
+      This role supports Ubuntu and Debian only.
 
-- name: Add Docker Repository
-  apt_repository:
-    repo: deb https://download.docker.com/linux/ubuntu focal stable
-    state: present
-  register: docker_repository
+- name: Determine dpkg architecture
+  ansible.builtin.command: dpkg --print-architecture
+  register: install_docker_dpkg_arch
+  changed_when: false
+  check_mode: false
 
-- name: Reboot host
-  reboot:
-  when: required_packages.changed or docker_apt_key.changed or docker_repository.changed
+- name: Configure Docker apt repository and install packages
+  become: true
+  block:
+    - name: Install apt prerequisites for Docker repository
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
 
-- name: Update apt and install Docker packages
-  apt:
-    name:
-      - docker-ce
-      - docker-ce-cli
-      - containerd.io
-      - docker-compose
-    state: latest
-    update_cache: true
+    - name: Remove legacy un-scoped Docker focal apt repository if present
+      ansible.builtin.apt_repository:
+        repo: deb https://download.docker.com/linux/ubuntu focal stable
+        state: absent
+        update_cache: false
+      when: ansible_facts['distribution'] == 'Ubuntu'
 
-- name: Add user to the Docker group
-  user:
+    - name: Ensure /etc/apt/keyrings directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download Docker official GPG key
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        owner: root
+        group: root
+        mode: "0644"
+        force: false
+      register: install_docker_gpg_key
+
+    - name: Add Docker apt repository
+      ansible.builtin.copy:
+        content: >
+          deb [arch={{ install_docker_dpkg_arch.stdout | trim }}
+          signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}
+          {{ ansible_facts['distribution_release'] }} stable
+        dest: /etc/apt/sources.list.d/docker.list
+        owner: root
+        group: root
+        mode: "0644"
+      register: install_docker_apt_repo
+
+    - name: Install Docker packages
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+        cache_valid_time: "{{ 0 if (install_docker_gpg_key is changed or install_docker_apt_repo is changed) else 3600 }}"
+      register: install_docker_packages
+      when: >-
+        not (ansible_check_mode and
+        (install_docker_gpg_key is changed or install_docker_apt_repo is changed))
+
+- name: Ensure Docker service is started and enabled
+  ansible.builtin.systemd:
+    name: docker
+    state: started
+    enabled: true
+  become: true
+  when: >-
+    not (ansible_check_mode and
+    (install_docker_packages is changed or install_docker_packages is skipped))
+
+- name: Gather system passwd database
+  ansible.builtin.getent:
+    database: passwd
+  when: install_docker_users | default([], true) | select() | list | length > 0
+
+- name: Add configured users to docker group
+  ansible.builtin.user:
     name: "{{ item }}"
     groups: docker
-    append: yes
-  loop:
-    - proxmox
+    append: true
+  loop: "{{ install_docker_users | default([], true) | select() | unique | list }}"
+  become: true
+  when:
+    - item in (ansible_facts.getent_passwd | default({}))
+    - not (ansible_check_mode and (install_docker_packages is changed or install_docker_packages is skipped))
