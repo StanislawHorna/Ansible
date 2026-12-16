@@ -1,0 +1,27 @@
+---
+- name: Determine target service filter list
+  ansible.builtin.set_fact:
+    systemd_service_target_list: >-
+      {{
+        (target_services.split(',') | map('trim') | reject('equalto', '') | list)
+        if (target_services is defined and target_services is string)
+        else (target_services | default([], true))
+      }}
+
+- name: Filter systemd services for this host
+  ansible.builtin.set_fact:
+    systemd_service_effective_projects: >-
+      {%- set result = {} -%}
+      {%- for name, cfg in (systemd_service_projects | default({}, true)).items() -%}
+        {%- if (systemd_service_target_list | length == 0) or (name in systemd_service_target_list) -%}
+          {%- set _ = result.update({name: (cfg if cfg is mapping else {})}) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ result }}
+
+- name: Deploy or remove each configured systemd service
+  ansible.builtin.include_tasks: deploy_one.yml
+  loop: "{{ systemd_service_effective_projects | dict2items }}"
+  loop_control:
+    loop_var: systemd_service_item
+    label: "{{ systemd_service_item.key }}"

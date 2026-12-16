@@ -1,0 +1,5 @@
+---
+systemd_service_local_dir: "{{ playbook_dir }}/services"
+systemd_service_unit_dir: "/etc/systemd/system"
+systemd_service_catalog: {}
+systemd_service_projects: {}

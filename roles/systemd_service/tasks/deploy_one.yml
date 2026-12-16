@@ -1,0 +1,456 @@
+---
+- name: "Resolve configuration for systemd service {{ systemd_service_item.key }}"
+  ansible.builtin.set_fact:
+    systemd_service_name: "{{ systemd_service_item.key }}"
+    systemd_service_cfg: "{{ systemd_service_item.value | default({}, true) }}"
+    systemd_service_state: "{{ (systemd_service_item.value | default({}, true)).state | default('present') }}"
+    systemd_service_local_src: "{{ systemd_service_local_dir }}/{{ systemd_service_item.key }}"
+    systemd_service_catalog_entry: "{{ systemd_service_catalog[systemd_service_item.key] | default({}, true) }}"
+
+- name: "Resolve unit and file settings for {{ systemd_service_name }}"
+  ansible.builtin.set_fact:
+    systemd_service_units: >-
+      {{
+        systemd_service_cfg.units
+        | default(systemd_service_catalog_entry.units | default([systemd_service_name ~ '.service'], true), true)
+      }}
+    systemd_service_enabled: "{{ systemd_service_cfg.enabled | default(systemd_service_catalog_entry.enabled | default(true, true), true) }}"
+    systemd_service_restart_on_change: >-
+      {{
+        systemd_service_cfg.restart_on_change
+        | default(systemd_service_catalog_entry.restart_on_change | default(true, true), true)
+      }}
+    systemd_service_env_file: "{{ systemd_service_cfg.env_file | default(systemd_service_catalog_entry.env_file | default('', true), true) }}"
+    systemd_service_files_dest: >-
+      {{
+        systemd_service_cfg.files_dest
+        | default(systemd_service_catalog_entry.files_dest | default('/etc/' ~ systemd_service_name, true), true)
+      }}
+    systemd_service_merged_env: >-
+      {{
+        (systemd_service_catalog_entry.default_env | default({}, true))
+        | combine(systemd_service_cfg.env | default({}, true))
+      }}
+    systemd_service_vault_env_list: >-
+      {{
+        (systemd_service_catalog_entry.vault_env | default([], true))
+        + (systemd_service_cfg.vault_env | default([], true))
+      }}
+
+- name: "Remove systemd service {{ systemd_service_name }}"
+  when: systemd_service_state == 'absent'
+  block:
+    - name: "Gather service facts before removing {{ systemd_service_name }}"
+      ansible.builtin.service_facts:
+      become: true
+
+    - name: "Stop and disable managed units for {{ systemd_service_name }}"
+      ansible.builtin.systemd:
+        name: "{{ systemd_service_unit }}"
+        state: stopped
+        enabled: false
+      loop: "{{ systemd_service_units }}"
+      loop_control:
+        loop_var: systemd_service_unit
+      when: systemd_service_unit in (ansible_facts.services | default({}))
+      become: true
+
+    - name: "Check local units and dropins directories for {{ systemd_service_name }}"
+      ansible.builtin.stat:
+        path: "{{ systemd_service_local_src }}/{{ systemd_service_subdir }}"
+      loop:
+        - units
+        - dropins
+      loop_control:
+        loop_var: systemd_service_subdir
+      register: systemd_service_absent_local_dirs
+      delegate_to: localhost
+      become: false
+      check_mode: false
+
+    - name: "Find local unit files to remove for {{ systemd_service_name }}"
+      ansible.builtin.find:
+        paths: "{{ systemd_service_local_src }}/units"
+        file_type: file
+        recurse: false
+        hidden: false
+      register: systemd_service_absent_unit_files
+      when: systemd_service_absent_local_dirs.results[0].stat.exists and systemd_service_absent_local_dirs.results[0].stat.isdir
+      delegate_to: localhost
+      become: false
+
+    - name: "Find local dropin files to remove for {{ systemd_service_name }}"
+      ansible.builtin.find:
+        paths: "{{ systemd_service_local_src }}/dropins"
+        file_type: file
+        recurse: true
+        hidden: false
+      register: systemd_service_absent_dropin_files
+      when: systemd_service_absent_local_dirs.results[1].stat.exists and systemd_service_absent_local_dirs.results[1].stat.isdir
+      delegate_to: localhost
+      become: false
+
+    - name: "Remove deployed unit files for {{ systemd_service_name }}"
+      ansible.builtin.file:
+        path: >-
+          {{ systemd_service_unit_dir }}/{{
+            (systemd_service_file.path | basename) | regex_replace('\\.j2$', '')
+          }}
+        state: absent
+      loop: "{{ systemd_service_absent_unit_files.files | default([]) }}"
+      loop_control:
+        loop_var: systemd_service_file
+        label: "{{ systemd_service_file.path | basename }}"
+      register: systemd_service_remove_units_result
+      become: true
+
+    - name: "Remove deployed dropin files for {{ systemd_service_name }}"
+      ansible.builtin.file:
+        path: >-
+          {{ systemd_service_unit_dir }}/{{
+            (systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/dropins') | regex_escape) ~ '/', ''))
+            | regex_replace('\\.j2$', '')
+          }}
+        state: absent
+      loop: "{{ systemd_service_absent_dropin_files.files | default([]) }}"
+      loop_control:
+        loop_var: systemd_service_file
+        label: "{{ systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/dropins') | regex_escape) ~ '/', '') }}"
+      register: systemd_service_remove_dropins_result
+      become: true
+
+    - name: "Remove environment file for {{ systemd_service_name }}"
+      ansible.builtin.file:
+        path: "{{ systemd_service_env_file }}"
+        state: absent
+      when: systemd_service_env_file | length > 0
+      become: true
+
+    - name: "Reload systemd after removing units for {{ systemd_service_name }}"
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: >-
+        (systemd_service_remove_units_result is changed)
+        or (systemd_service_remove_dropins_result is changed)
+      become: true
+
+- name: "Deploy systemd service {{ systemd_service_name }}"
+  when: systemd_service_state == 'present'
+  block:
+    - name: "Verify local service directory exists for {{ systemd_service_name }}"
+      ansible.builtin.stat:
+        path: "{{ systemd_service_local_src }}"
+      register: systemd_service_local_dir_stat
+      delegate_to: localhost
+      become: false
+      check_mode: false
+
+    - name: "Fail if local service directory is missing for {{ systemd_service_name }}"
+      ansible.builtin.assert:
+        that:
+          - systemd_service_local_dir_stat.stat.exists
+          - systemd_service_local_dir_stat.stat.isdir
+        fail_msg: "Local service directory '{{ systemd_service_local_src }}' does not exist for service '{{ systemd_service_name }}'."
+
+    - name: "Check optional local subdirectories for {{ systemd_service_name }}"
+      ansible.builtin.stat:
+        path: "{{ systemd_service_local_src }}/{{ systemd_service_subdir }}"
+      loop:
+        - units
+        - dropins
+        - files
+      loop_control:
+        loop_var: systemd_service_subdir
+      register: systemd_service_present_local_dirs
+      delegate_to: localhost
+      become: false
+      check_mode: false
+
+    - name: "Deploy unit files for {{ systemd_service_name }}"
+      when: systemd_service_present_local_dirs.results[0].stat.exists and systemd_service_present_local_dirs.results[0].stat.isdir
+      block:
+        - name: "Find local unit files for {{ systemd_service_name }}"
+          ansible.builtin.find:
+            paths: "{{ systemd_service_local_src }}/units"
+            file_type: file
+            recurse: false
+            hidden: false
+            excludes:
+              - ".DS_Store"
+          register: systemd_service_local_unit_files
+          delegate_to: localhost
+          become: false
+
+        - name: "Copy static unit files for {{ systemd_service_name }}"
+          ansible.builtin.copy:
+            src: "{{ systemd_service_file.path }}"
+            dest: "{{ systemd_service_unit_dir }}/{{ systemd_service_file.path | basename }}"
+            owner: root
+            group: root
+            mode: "0644"
+          loop: "{{ systemd_service_local_unit_files.files | default([]) }}"
+          loop_control:
+            loop_var: systemd_service_file
+            label: "{{ systemd_service_file.path | basename }}"
+          when: not systemd_service_file.path.endswith('.j2')
+          register: systemd_service_copy_units_result
+          become: true
+
+        - name: "Render template unit files for {{ systemd_service_name }}"
+          ansible.builtin.template:
+            src: "{{ systemd_service_file.path }}"
+            dest: "{{ systemd_service_unit_dir }}/{{ (systemd_service_file.path | basename) | regex_replace('\\.j2$', '') }}"
+            owner: root
+            group: root
+            mode: "0644"
+          loop: "{{ systemd_service_local_unit_files.files | default([]) }}"
+          loop_control:
+            loop_var: systemd_service_file
+            label: "{{ systemd_service_file.path | basename }}"
+          when: systemd_service_file.path.endswith('.j2')
+          register: systemd_service_tmpl_units_result
+          become: true
+
+    - name: "Deploy dropin files for {{ systemd_service_name }}"
+      when: systemd_service_present_local_dirs.results[1].stat.exists and systemd_service_present_local_dirs.results[1].stat.isdir
+      block:
+        - name: "Find local dropin subdirectories for {{ systemd_service_name }}"
+          ansible.builtin.find:
+            paths: "{{ systemd_service_local_src }}/dropins"
+            file_type: directory
+            recurse: true
+            hidden: false
+          register: systemd_service_local_dropin_subdirs
+          delegate_to: localhost
+          become: false
+
+        - name: "Find local dropin files for {{ systemd_service_name }}"
+          ansible.builtin.find:
+            paths: "{{ systemd_service_local_src }}/dropins"
+            file_type: file
+            recurse: true
+            hidden: false
+            excludes:
+              - ".DS_Store"
+          register: systemd_service_local_dropin_files
+          delegate_to: localhost
+          become: false
+
+        - name: "Ensure remote dropin subdirectories exist for {{ systemd_service_name }}"
+          ansible.builtin.file:
+            path: >-
+              {{ systemd_service_unit_dir }}/{{
+                systemd_service_dir.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/dropins') | regex_escape) ~ '/', '')
+              }}
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+          loop: "{{ systemd_service_local_dropin_subdirs.files | default([]) }}"
+          loop_control:
+            loop_var: systemd_service_dir
+            label: "{{ systemd_service_dir.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/dropins') | regex_escape) ~ '/', '') }}"
+          become: true
+
+        - name: "Copy static dropin files for {{ systemd_service_name }}"
+          ansible.builtin.copy:
+            src: "{{ systemd_service_file.path }}"
+            dest: >-
+              {{ systemd_service_unit_dir }}/{{
+                systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/dropins') | regex_escape) ~ '/', '')
+              }}
+            owner: root
+            group: root
+            mode: "0644"
+          loop: "{{ systemd_service_local_dropin_files.files | default([]) }}"
+          loop_control:
+            loop_var: systemd_service_file
+            label: "{{ systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/dropins') | regex_escape) ~ '/', '') }}"
+          when: not systemd_service_file.path.endswith('.j2')
+          register: systemd_service_copy_dropins_result
+          become: true
+
+        - name: "Render template dropin files for {{ systemd_service_name }}"
+          ansible.builtin.template:
+            src: "{{ systemd_service_file.path }}"
+            dest: >-
+              {{ systemd_service_unit_dir }}/{{
+                (systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/dropins') | regex_escape) ~ '/', ''))
+                | regex_replace('\\.j2$', '')
+              }}
+            owner: root
+            group: root
+            mode: "0644"
+          loop: "{{ systemd_service_local_dropin_files.files | default([]) }}"
+          loop_control:
+            loop_var: systemd_service_file
+            label: "{{ systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/dropins') | regex_escape) ~ '/', '') }}"
+          when: systemd_service_file.path.endswith('.j2')
+          register: systemd_service_tmpl_dropins_result
+          become: true
+
+    - name: "Deploy config files for {{ systemd_service_name }}"
+      when: systemd_service_present_local_dirs.results[2].stat.exists and systemd_service_present_local_dirs.results[2].stat.isdir
+      block:
+        - name: "Find local config subdirectories for {{ systemd_service_name }}"
+          ansible.builtin.find:
+            paths: "{{ systemd_service_local_src }}/files"
+            file_type: directory
+            recurse: true
+            hidden: false
+          register: systemd_service_local_file_subdirs
+          delegate_to: localhost
+          become: false
+
+        - name: "Find local config files for {{ systemd_service_name }}"
+          ansible.builtin.find:
+            paths: "{{ systemd_service_local_src }}/files"
+            file_type: file
+            recurse: true
+            hidden: false
+            excludes:
+              - ".DS_Store"
+          register: systemd_service_local_config_files
+          delegate_to: localhost
+          become: false
+
+        - name: "Ensure remote config base directory exists for {{ systemd_service_name }}"
+          ansible.builtin.file:
+            path: "{{ systemd_service_files_dest }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+          become: true
+
+        - name: "Ensure remote config subdirectories exist for {{ systemd_service_name }}"
+          ansible.builtin.file:
+            path: >-
+              {{ systemd_service_files_dest }}/{{
+                systemd_service_dir.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/files') | regex_escape) ~ '/', '')
+              }}
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+          loop: "{{ systemd_service_local_file_subdirs.files | default([]) }}"
+          loop_control:
+            loop_var: systemd_service_dir
+            label: "{{ systemd_service_dir.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/files') | regex_escape) ~ '/', '') }}"
+          become: true
+
+        - name: "Copy static config files for {{ systemd_service_name }}"
+          ansible.builtin.copy:
+            src: "{{ systemd_service_file.path }}"
+            dest: >-
+              {{ systemd_service_files_dest }}/{{
+                systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/files') | regex_escape) ~ '/', '')
+              }}
+            owner: root
+            group: root
+            mode: "0644"
+          loop: "{{ systemd_service_local_config_files.files | default([]) }}"
+          loop_control:
+            loop_var: systemd_service_file
+            label: "{{ systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/files') | regex_escape) ~ '/', '') }}"
+          when: not systemd_service_file.path.endswith('.j2')
+          register: systemd_service_copy_files_result
+          become: true
+
+        - name: "Render template config files for {{ systemd_service_name }}"
+          ansible.builtin.template:
+            src: "{{ systemd_service_file.path }}"
+            dest: >-
+              {{ systemd_service_files_dest }}/{{
+                (systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/files') | regex_escape) ~ '/', ''))
+                | regex_replace('\\.j2$', '')
+              }}
+            owner: root
+            group: root
+            mode: "0644"
+          loop: "{{ systemd_service_local_config_files.files | default([]) }}"
+          loop_control:
+            loop_var: systemd_service_file
+            label: "{{ systemd_service_file.path | regex_replace('^' ~ ((systemd_service_local_src ~ '/files') | regex_escape) ~ '/', '') }}"
+          when: systemd_service_file.path.endswith('.j2')
+          register: systemd_service_tmpl_files_result
+          become: true
+
+    - name: "Fetch secrets from Vault for {{ systemd_service_name }}"
+      community.hashi_vault.vault_kv2_get:
+        url: "{{ vault_url }}"
+        validate_certs: "{{ vault_validate_certs | default(true) }}"
+        engine_mount_point: "{{ systemd_service_vault_item.mount }}"
+        path: "{{ systemd_service_vault_item.path }}"
+      loop: "{{ systemd_service_vault_env_list }}"
+      loop_control:
+        loop_var: systemd_service_vault_item
+      register: systemd_service_vault_secret_results
+      delegate_to: localhost
+      become: false
+      no_log: true
+      when:
+        - systemd_service_env_file | length > 0
+        - systemd_service_vault_env_list | length > 0
+
+    - name: "Ensure parent directory exists for environment file of {{ systemd_service_name }}"
+      ansible.builtin.file:
+        path: "{{ systemd_service_env_file | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      become: true
+      when:
+        - systemd_service_env_file | length > 0
+        - (systemd_service_merged_env | length > 0) or (systemd_service_vault_env_list | length > 0)
+
+    - name: "Render environment file for {{ systemd_service_name }}"
+      ansible.builtin.template:
+        src: env.j2
+        dest: "{{ systemd_service_env_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+      become: true
+      no_log: "{{ systemd_service_vault_env_list | length > 0 }}"
+      register: systemd_service_env_result
+      when:
+        - systemd_service_env_file | length > 0
+        - (systemd_service_merged_env | length > 0) or (systemd_service_vault_env_list | length > 0)
+
+    - name: "Compute change flags for {{ systemd_service_name }}"
+      ansible.builtin.set_fact:
+        systemd_service_units_changed: >-
+          {{
+            (systemd_service_copy_units_result is defined and (systemd_service_copy_units_result is changed))
+            or (systemd_service_tmpl_units_result is defined and (systemd_service_tmpl_units_result is changed))
+            or (systemd_service_copy_dropins_result is defined and (systemd_service_copy_dropins_result is changed))
+            or (systemd_service_tmpl_dropins_result is defined and (systemd_service_tmpl_dropins_result is changed))
+          }}
+        systemd_service_config_changed: >-
+          {{
+            (systemd_service_copy_units_result is defined and (systemd_service_copy_units_result is changed))
+            or (systemd_service_tmpl_units_result is defined and (systemd_service_tmpl_units_result is changed))
+            or (systemd_service_copy_dropins_result is defined and (systemd_service_copy_dropins_result is changed))
+            or (systemd_service_tmpl_dropins_result is defined and (systemd_service_tmpl_dropins_result is changed))
+            or (systemd_service_copy_files_result is defined and (systemd_service_copy_files_result is changed))
+            or (systemd_service_tmpl_files_result is defined and (systemd_service_tmpl_files_result is changed))
+            or (systemd_service_env_result is defined and (systemd_service_env_result is changed))
+          }}
+
+    - name: "Reload systemd daemon for {{ systemd_service_name }}"
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: systemd_service_units_changed | bool
+      become: true
+
+    - name: "Ensure managed units are enabled and running for {{ systemd_service_name }}"
+      ansible.builtin.systemd:
+        name: "{{ systemd_service_unit }}"
+        enabled: "{{ systemd_service_enabled | bool }}"
+        state: "{{ 'restarted' if (systemd_service_config_changed | bool and systemd_service_restart_on_change | bool) else 'started' }}"
+      loop: "{{ systemd_service_units }}"
+      loop_control:
+        loop_var: systemd_service_unit
+      become: true
