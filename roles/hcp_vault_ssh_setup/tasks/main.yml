@@ -1,26 +1,35 @@
+---
 - name: Validate required Vault AppRole credentials are provided
   ansible.builtin.assert:
     that:
-      - vault_role_id is defined
-      - vault_role_id is not none
-      - vault_role_id | string | trim | length > 0
-      - vault_secret_id is defined
-      - vault_secret_id is not none
-      - vault_secret_id | string | trim | length > 0
+      - hcp_vault_ssh_setup_vault_role_id is defined
+      - hcp_vault_ssh_setup_vault_role_id is not none
+      - hcp_vault_ssh_setup_vault_role_id | string | trim | length > 0
+      - hcp_vault_ssh_setup_vault_secret_id is defined
+      - hcp_vault_ssh_setup_vault_secret_id is not none
+      - hcp_vault_ssh_setup_vault_secret_id | string | trim | length > 0
     fail_msg: >-
       Missing required Vault AppRole credentials:
       {{
         (
-          (['vault_role_id (ANSIBLE_HASHI_VAULT_ROLE_ID)'] if (vault_role_id | default('', true) | string | trim | length == 0) else []) +
-          (['vault_secret_id (ANSIBLE_HASHI_VAULT_SECRET_ID)'] if (vault_secret_id | default('', true) | string | trim | length == 0) else [])
+          (
+            ['hcp_vault_ssh_setup_vault_role_id (ANSIBLE_HASHI_VAULT_ROLE_ID)']
+            if (hcp_vault_ssh_setup_vault_role_id | default('', true) | string | trim | length == 0)
+            else []
+          ) +
+          (
+            ['hcp_vault_ssh_setup_vault_secret_id (ANSIBLE_HASHI_VAULT_SECRET_ID)']
+            if (hcp_vault_ssh_setup_vault_secret_id | default('', true) | string | trim | length == 0)
+            else []
+          )
         ) | join(', ')
       }}.
       Please set the corresponding environment variable(s) or role variable(s).
     quiet: true
 
 - name: Ensure temporary directory exists
-  file:
-    path: "{{ ssh_key_temp_dir }}"
+  ansible.builtin.file:
+    path: "{{ hcp_vault_ssh_setup_ssh_key_temp_dir }}"
     state: directory
     mode: "0700"
   delegate_to: localhost
@@ -28,27 +37,27 @@
   changed_when: false
 
 - name: Fetch SSH private key from Vault
-  set_fact:
-    ssh_private_key: >-
-      {{ 
-        lookup('community.hashi_vault.hashi_vault', 
-          'secret=' + vault_vm_ssh_access_key_mount_point + vault_vm_ssh_access_key_path + ' '
+  ansible.builtin.set_fact:
+    hcp_vault_ssh_setup_ssh_private_key: >-
+      {{
+        lookup('community.hashi_vault.hashi_vault',
+          'secret=' + hcp_vault_ssh_setup_vault_vm_ssh_access_key_mount_point + hcp_vault_ssh_setup_vault_vm_ssh_access_key_path + ' '
           'auth_method=approle ' +
-          'role_id=' + (vault_role_id | string) + ' ' +
-          'secret_id=' + (vault_secret_id | string) + ' ' +
-          'url=' + vault_url + ' ' +
-          'validate_certs=' + (vault_validate_certs | lower | string)
-          ) [vault_vm_ssh_access_key_field]
+          'role_id=' + (hcp_vault_ssh_setup_vault_role_id | string) + ' ' +
+          'secret_id=' + (hcp_vault_ssh_setup_vault_secret_id | string) + ' ' +
+          'url=' + hcp_vault_ssh_setup_vault_url + ' ' +
+          'validate_certs=' + (hcp_vault_ssh_setup_vault_validate_certs | lower | string)
+          ) [hcp_vault_ssh_setup_vault_vm_ssh_access_key_field]
       }}
 
 - name: Write SSH private key to temporary file
-  copy:
-    content: "{{ ssh_private_key }}"
-    dest: "{{ ssh_key_temp_path }}"
+  ansible.builtin.copy:
+    content: "{{ hcp_vault_ssh_setup_ssh_private_key }}"
+    dest: "{{ hcp_vault_ssh_setup_ssh_key_temp_path }}"
     mode: "0600"
   delegate_to: localhost
   changed_when: false
 
 - name: Set ansible_ssh_private_key_file for connection
-  set_fact:
-    ansible_ssh_private_key_file: "{{ ssh_key_temp_path }}"
+  ansible.builtin.set_fact:
+    ansible_ssh_private_key_file: "{{ hcp_vault_ssh_setup_ssh_key_temp_path }}"
