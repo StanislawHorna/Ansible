@@ -1,3 +1,23 @@
+- name: Validate required Vault AppRole credentials are provided
+  ansible.builtin.assert:
+    that:
+      - vault_role_id is defined
+      - vault_role_id is not none
+      - vault_role_id | string | trim | length > 0
+      - vault_secret_id is defined
+      - vault_secret_id is not none
+      - vault_secret_id | string | trim | length > 0
+    fail_msg: >-
+      Missing required Vault AppRole credentials:
+      {{
+        (
+          (['vault_role_id (ANSIBLE_HASHI_VAULT_ROLE_ID)'] if (vault_role_id | default('', true) | string | trim | length == 0) else []) +
+          (['vault_secret_id (ANSIBLE_HASHI_VAULT_SECRET_ID)'] if (vault_secret_id | default('', true) | string | trim | length == 0) else [])
+        ) | join(', ')
+      }}.
+      Please set the corresponding environment variable(s) or role variable(s).
+    quiet: true
+
 - name: Ensure temporary directory exists
   file:
     path: "{{ ssh_key_temp_dir }}"
@@ -14,8 +34,8 @@
         lookup('community.hashi_vault.hashi_vault', 
           'secret=' + vault_vm_ssh_access_key_mount_point + vault_vm_ssh_access_key_path + ' '
           'auth_method=approle ' +
-          'role_id=' + lookup('env', 'ANSIBLE_HASHI_VAULT_ROLE_ID') + ' ' +
-          'secret_id=' + lookup('env', 'ANSIBLE_HASHI_VAULT_SECRET_ID') + ' ' +
+          'role_id=' + (vault_role_id | string) + ' ' +
+          'secret_id=' + (vault_secret_id | string) + ' ' +
           'url=' + vault_url + ' ' +
           'validate_certs=' + (vault_validate_certs | lower | string)
           ) [vault_vm_ssh_access_key_field]
